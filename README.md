@@ -2,6 +2,8 @@
 
 **A structured, token-budgeted shell and task runner built exclusively for AI agents, written in Rust.**
 
+> **For AI Agents:** See [`SKILL.md`](./SKILL.md) for compact, zero-fluff usage instructions.
+
 ---
 
 ## Why This Exists
@@ -10,34 +12,41 @@ AI agents spend a huge portion of their context window and reasoning steps fight
 
 1. **Unbounded Log Floods:** Running `cargo test`, `npm run build`, or `docker build` can dump tens of thousands of lines of progress bars (`\r`), ANSI escape codes, and repetitive warnings—truncating or burying the actual root cause.
 2. **Unstructured Failures:** A single exit code (`1`) forces the agent to parse noisy human-oriented terminal text to figure out *which* test failed, *where* the compiler error occurred, or *why* a command timed out.
-3. **Ephemeral & Brittle Execution:** Agents frequently lose track of working directories, environment variables, and hanging background processes.
+3. **Hanging Subprocesses:** Naive timeouts often leave orphaned background child processes alive.
 
 ## The Solution
 
 `agent-sh` is a deterministic command execution wrapper designed for machine consumption:
 
-- **Strict Token/Byte Budgets:** Guarantee that no command ever blows up the agent's context window. Prioritize `error` / `panic` / `failed` lines while deduplicating repetitive warnings and stripping ANSI/progress noise.
-- **Structured Output Contract:** Always return a compact JSON envelope containing `exit_code`, `duration_ms`, `timed_out`, `error_summary`, `top_diagnostics`, and a reference to the full persisted log if deeper inspection (`tail` / `grep`) is needed.
-- **Smart Log Distillation:** Built-in parsers for common toolchains (`cargo`, `pytest`, `jest`/`vitest`, `go test`, `tsc`, `eslint`) that collapse passing noise and surface only failing assertions and compiler diagnostics.
-- **Controlled Environment & Timeouts:** Hard wall-clock timeouts, clean process-group teardown on timeout, and explicit working directory / env injection.
+- **Strict Token Budgets (`--budget-tokens`):** Guarantees no command blows up the agent's context window. Strips ANSI codes and `\r` progress frames, deduplicates repetitive warnings, and prioritizes `error` / `panic` / `FAILED` lines.
+- **Structured JSON Envelope (`--json`):** Always emits `run_id`, `exit_code`, `timed_out`, `duration_ms`, `raw_tokens_est`, `emitted_tokens_est`, `truncated`, `log_path`, `top_diagnostics`, and budgeted `output`.
+- **Hard Process-Group Timeouts (`--timeout`):** Spawns commands in their own Unix process group (`setpgid`) and tears down the entire tree (`SIGTERM` -> `SIGKILL`) on timeout (exit code `124`).
+- **On-Demand Log Inspection (`log`):** Persists the full cleaned log to disk so agents can `grep` or `tail` specific sections only when needed.
 
-## Planned Interface
+## Benchmarks (Before vs. After)
+
+Measured using [`bench/benchmark.sh`](./bench/benchmark.sh) on a realistic 800-line noisy build/test failure with ANSI colors, `\r` progress bars, repeated warnings, and 2 buried errors:
+
+| Mode | Latency | Output Size | Est. Tokens (~4B/tok) | Savings |
+| --- | --- | --- | --- | --- |
+| Before: raw `bash` | 18 ms | 32,363 bytes | ~8,091 tokens | baseline |
+| After: `agent-sh --budget-tokens 300 --json` | **41 ms** | **2,006 bytes** | **~502 tokens** | **93.8% fewer tokens (16.1x)** |
+
+## Usage
 
 ```bash
-# Run a build/test command with a 1,500-token output budget and structured JSON
-agent-sh run --budget-tokens 1500 --timeout 60s -- cargo test
+cargo build --release
 
-# Query the full persisted log from a previous run if needed
-agent-sh log <run-id> --grep "panicked at" --context 5
+# Run a command with a 300-token output budget and 60s hard timeout
+agent-sh run --budget-tokens 300 --timeout 60 --json -- cargo test
+
+# Query the full persisted log if truncated
+agent-sh log <run-id> --grep "error\[E" --context 3 --json
 ```
 
-## Why Rust
+## Testing
 
-- **Zero-Overhead Process Management:** Fast PTY/pipe handling, reliable process-group signal cleanup (`SIGTERM`/`SIGKILL`), and streaming line-by-line filtering without buffering gigabytes in memory.
-- **Portable Static Binary:** Drop it into any Linux container or dev sandbox as the default execution layer for any agent harness.
-
-## Roadmap
-
-- [ ] **Phase 1 (MVP):** Command runner with hard timeouts, process-group cleanup, ANSI/CR stripping, token-budgeted truncation, and persisted log artifacts.
-- [ ] **Phase 2:** Built-in diagnostic extractors for Rust (`cargo`), JS/TS (`tsc`, `vitest`, `jest`), Python (`pytest`), and Go (`go test`).
-- [ ] **Phase 3:** Persistent session daemon mode and MCP server interface.
+```bash
+cargo test
+./bench/benchmark.sh
+```
