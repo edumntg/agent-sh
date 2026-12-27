@@ -25,6 +25,17 @@ AI agents spend a huge portion of their context window and reasoning steps fight
 
 ## Benchmarks (Before vs. After)
 
+### 1. Real-World Open-Source Benchmark (`BurntSushi/ripgrep` & `cargo test --verbose`)
+
+Measured using [`bench/benchmark_real.sh`](./bench/benchmark_real.sh) against [`BurntSushi/ripgrep`](https://github.com/BurntSushi/ripgrep) (commit `496a9db`) and live `cargo test --verbose`:
+
+| Command | Before (Raw) | After (`agent-sh --json`) | Savings |
+| --- | --- | --- | --- |
+| `git log -n 20 --stat -p` (ripgrep) | 41 ms, ~28,077 tokens | **56 ms, ~734 tokens** (`--budget-tokens 400`) | **97.4% fewer tokens (38.3x)** |
+| `cargo test --verbose` | 707 ms, ~1,398 tokens | **337 ms, ~341 tokens** (`--budget-tokens 300`) | **75.6% fewer tokens (4.1x)** |
+
+### 2. Synthetic Noisy Build Failure Benchmark
+
 Measured using [`bench/benchmark.sh`](./bench/benchmark.sh) on a realistic 800-line noisy build/test failure with ANSI colors, `\r` progress bars, repeated warnings, and 2 buried errors:
 
 | Mode | Latency | Output Size | Est. Tokens (~4B/tok) | Savings |
