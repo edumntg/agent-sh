@@ -109,38 +109,20 @@ pub fn distill_log(raw: &str, budget_tokens: usize) -> DistillResult {
         };
     }
 
-    // 3. Budget exceeded: prioritize diagnostic blocks + tail context + head
-    let mut selected: Vec<String> = Vec::new();
-    let mut used = 0usize;
+    // 3. Budget exceeded: prioritize diagnostic blocks (with full multi-line context) + tail + head.
+    // Never cut mid-line, and allocate diagnostics FIRST so compiler/test errors are never truncated.
+    let diag_budget = (max_bytes * 55) / 100;
+    let tail_budget = (max_bytes * 30) / 100;
+    let head_budget = max_bytes.saturating_sub(diag_budget + tail_budget);
 
-    // Reserve ~20% for head, ~50% for diagnostics + context, ~30% for tail
-    let head_budget = max_bytes / 5;
-    let diag_budget = (max_bytes * 5) / 10;
-    let tail_budget = max_bytes.saturating_sub(head_budget + diag_budget);
-
-    // Head
-    let mut head_lines = Vec::new();
-    let mut head_used = 0usize;
-    for l in &deduped {
-        if head_used + l.len() + 1 > head_budget {
-            break;
-        }
-        head_lines.push(l.clone());
-        head_used += l.len() + 1;
-    }
-    if !head_lines.is_empty() {
-        used += head_used;
-        selected.extend(head_lines);
-    }
-
-    // Diagnostics with +/- 1 line context
+    // Diagnostics with -1..+5 line context (captures full Rust/Python/TS error blocks)
     let mut diag_lines = Vec::new();
     let mut diag_used = 0usize;
     let mut included_idx = vec![false; deduped.len()];
     for (i, l) in deduped.iter().enumerate() {
         if diag_re().is_match(l) {
             let start = i.saturating_sub(1);
-            let end = (i + 2).min(deduped.len());
+            let end = (i + 6).min(deduped.len());
             for j in start..end {
                 if !included_idx[j] {
                     let cand = &deduped[j];
@@ -153,38 +135,54 @@ pub fn distill_log(raw: &str, budget_tokens: usize) -> DistillResult {
             }
         }
     }
-    if !diag_lines.is_empty() {
-        selected.push("--- [prioritized diagnostics] ---".to_string());
-        used += 34 + diag_used;
-        selected.extend(diag_lines);
+
+    // Head (only lines not already in diagnostics)
+    let mut head_lines = Vec::new();
+    let mut head_used = 0usize;
+    for (i, l) in deduped.iter().enumerate() {
+        if included_idx[i] {
+            continue;
+        }
+        if head_used + l.len() + 1 > head_budget {
+            break;
+        }
+        head_lines.push(l.clone());
+        head_used += l.len() + 1;
     }
 
-    // Tail
+    // Remaining budget goes to tail (preferring lines not already emitted in diagnostics)
+    let overhead = 60usize;
+    let remaining_for_tail = max_bytes
+        .saturating_sub(head_used + diag_used + overhead)
+        .max(tail_budget.min(max_bytes.saturating_sub(diag_used + overhead)));
     let mut tail_lines = Vec::new();
     let mut tail_used = 0usize;
-    let rem = max_bytes.saturating_sub(used).max(tail_budget);
-    for l in deduped.iter().rev() {
-        if tail_used + l.len() + 1 > rem {
+    for (i, l) in deduped.iter().enumerate().rev() {
+        if included_idx[i] {
+            continue;
+        }
+        if tail_used + l.len() + 1 > remaining_for_tail {
             break;
         }
         tail_lines.push(l.clone());
         tail_used += l.len() + 1;
     }
     tail_lines.reverse();
+
+    let mut selected: Vec<String> = Vec::new();
+    if !head_lines.is_empty() {
+        selected.extend(head_lines);
+    }
+    if !diag_lines.is_empty() {
+        selected.push("--- [prioritized diagnostics] ---".to_string());
+        selected.extend(diag_lines);
+    }
     if !tail_lines.is_empty() {
         selected.push("--- [tail] ---".to_string());
         selected.extend(tail_lines);
     }
 
-    let mut out = selected.join("\n");
-    if out.len() > max_bytes {
-        // Hard byte cap respecting UTF-8 char boundary
-        let mut cut = max_bytes;
-        while cut > 0 && !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.truncate(cut);
-    }
+    let out = selected.join("\n");
     let emitted_bytes = out.len();
 
     DistillResult {
