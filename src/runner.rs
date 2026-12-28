@@ -1,8 +1,8 @@
-use crate::distill::{clean_output, distill_cleaned, estimate_tokens};
+use crate::distill::{distill_cleaned, estimate_tokens};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -67,6 +67,9 @@ pub fn execute_command(opts: &RunOptions) -> Result<RunReport> {
     let run_id = format!("run-{}-{}-{}", ts, std::process::id(), seq);
     let log_path = opts.log_dir.join(format!("{}.log", run_id));
 
+    // File-backed descriptors cannot deadlock if a grandchild inherits stdout.
+    let stdout = tempfile::tempfile_in(&opts.log_dir)?;
+    let stderr = tempfile::tempfile_in(&opts.log_dir)?;
     let mut cmd = Command::new(&opts.command[0]);
     cmd.args(&opts.command[1..])
         .stdin(if opts.stdin_data.is_some() {
@@ -74,8 +77,8 @@ pub fn execute_command(opts: &RunOptions) -> Result<RunReport> {
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?);
 
     if let Some(cwd) = &opts.cwd {
         cmd.current_dir(cwd);
@@ -110,21 +113,6 @@ pub fn execute_command(opts: &RunOptions) -> Result<RunReport> {
         }
     }
 
-    let mut stdout_pipe = child.stdout.take().unwrap();
-    let mut stderr_pipe = child.stderr.take().unwrap();
-
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::with_capacity(4096);
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::with_capacity(1024);
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
-
     // Dedicated event-driven waiter: zero polling sleep! Wakes immediately upon child exit.
     let (tx, rx) = mpsc::channel();
     let wait_handle = thread::spawn(move || {
@@ -141,11 +129,11 @@ pub fn execute_command(opts: &RunOptions) -> Result<RunReport> {
             unsafe {
                 libc::kill(-pgid, libc::SIGTERM);
             }
-            if rx.recv_timeout(Duration::from_millis(100)).is_err() {
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
-                let _ = rx.recv_timeout(Duration::from_millis(200));
+            // Give every process a grace period, including descendants whose
+            // parent handled TERM and exited first.
+            thread::sleep(Duration::from_millis(100));
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
             }
             124
         }
@@ -154,35 +142,15 @@ pub fn execute_command(opts: &RunOptions) -> Result<RunReport> {
     let _ = wait_handle.join();
 
     let duration_ms = start.elapsed().as_millis();
-    let stdout_bytes = stdout_handle.join().unwrap_or_default();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let preview = crate::capture::capture([stdout, stderr], &log_path, opts.raw_mode)?;
+    let distilled = distill_cleaned(
+        &preview.text,
+        preview.bytes,
+        opts.budget_tokens,
+        opts.raw_mode,
+    );
 
-    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
-    let stderr_str = String::from_utf8_lossy(&stderr_bytes);
-
-    let combined = match (stdout_str.is_empty(), stderr_str.is_empty()) {
-        (false, false) => {
-            let a = stdout_str.trim_end();
-            let b = stderr_str.trim_end();
-            let mut s = String::with_capacity(a.len() + b.len() + 1);
-            s.push_str(a);
-            s.push('\n');
-            s.push_str(b);
-            s
-        }
-        (false, true) => stdout_str.into_owned(),
-        (true, false) => stderr_str.into_owned(),
-        (true, true) => String::new(),
-    };
-
-    let raw_bytes = combined.len();
-    let cleaned_full = clean_output(&combined);
-    fs::write(&log_path, &cleaned_full)
-        .with_context(|| format!("Failed to persist log to '{}'", log_path.display()))?;
-
-    let distilled = distill_cleaned(&cleaned_full, raw_bytes, opts.budget_tokens, opts.raw_mode);
-
-    Ok(RunReport {
+    let mut report = RunReport {
         run_id,
         command: opts.command.clone(),
         exit_code,
@@ -192,11 +160,94 @@ pub fn execute_command(opts: &RunOptions) -> Result<RunReport> {
         raw_tokens_est: estimate_tokens(distilled.raw_bytes),
         emitted_bytes: distilled.emitted_bytes,
         emitted_tokens_est: estimate_tokens(distilled.emitted_bytes),
-        truncated: distilled.truncated,
+        truncated: distilled.truncated || preview.sampled,
         log_path: log_path.display().to_string(),
         top_diagnostics: distilled.top_diagnostics,
         output: distilled.output,
-    })
+    };
+    if !opts.raw_mode {
+        report.fit_budget(opts.budget_tokens.saturating_mul(4))?;
+    }
+    Ok(report)
+}
+
+impl RunReport {
+    // Account for JSON escaping, command echo and duplicated diagnostics.
+    // For impossibly small limits retain the fields needed to recover the log.
+    fn fit_budget(&mut self, limit: usize) -> Result<()> {
+        self.recount();
+        if serde_json::to_vec(self)?.len() < limit {
+            return Ok(());
+        }
+        self.truncated = true;
+        self.command.truncate(1);
+        if self.command.first().is_some_and(|s| s.len() > 64) {
+            self.command.clear();
+        }
+        if serde_json::to_vec(self)?.len() < limit {
+            return Ok(());
+        }
+        if self.output.is_empty() {
+            self.output = self.top_diagnostics.first().cloned().unwrap_or_default();
+        }
+        self.top_diagnostics.clear();
+        self.recount();
+        let size = serde_json::to_vec(self)?.len() + 1;
+        if size > limit {
+            let overhead = size - (serde_json::to_vec(&self.output)?.len() - 2);
+            let mut remaining = limit.saturating_sub(overhead);
+            // Prefer actual failure lines over banners and progress messages.
+            if let Some((_, block)) = self
+                .output
+                .split_once("--- [prioritized diagnostics] ---\n")
+            {
+                let block = block
+                    .split("--- [tail] ---")
+                    .next()
+                    .unwrap_or(block)
+                    .trim_end();
+                if let Some(index) = block.lines().position(crate::distill::is_diagnostic_line) {
+                    let diagnostic = block.lines().skip(index).collect::<Vec<_>>().join("\n");
+                    if serde_json::to_vec(&diagnostic)?.len() > remaining.saturating_add(2) {
+                        let mut lines = diagnostic.lines();
+                        let first = lines.next().unwrap_or_default();
+                        self.output = match lines.next_back() {
+                            Some(last) => format!("{first}\n{last}"),
+                            None => first.to_owned(),
+                        };
+                    } else if self
+                        .output
+                        .find(&diagnostic)
+                        .is_some_and(|pos| pos + diagnostic.len() > remaining)
+                    {
+                        self.output = diagnostic;
+                    }
+                }
+            }
+            let mut cut = 0;
+            for c in self.output.chars() {
+                let bytes = match c {
+                    '\\' | '"' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+                    c if c.is_ascii_control() => 6,
+                    _ => c.len_utf8(),
+                };
+                if remaining < bytes {
+                    break;
+                }
+                remaining -= bytes;
+                cut += c.len_utf8();
+            }
+            self.output.truncate(cut);
+            self.recount();
+        }
+        Ok(())
+    }
+
+    fn recount(&mut self) {
+        self.emitted_bytes =
+            self.output.len() + self.top_diagnostics.iter().map(String::len).sum::<usize>();
+        self.emitted_tokens_est = estimate_tokens(self.emitted_bytes);
+    }
 }
 
 pub fn execute_batch(
