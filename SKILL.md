@@ -5,7 +5,9 @@ description: Structured, token-budgeted command and parallel batch runner with h
 
 # agent-sh
 
-Run single or batch commands with strict token budgets, clean timeouts, and structured JSON output.
+Run single or batch commands with estimated token budgets, clean timeouts, and structured JSON output.
+
+Check `truncated` and retrieve the persisted log when a preview omits arguments or diagnostics. Metadata has a minimum size.
 
 ## Commands
 

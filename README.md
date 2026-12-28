@@ -18,44 +18,29 @@ AI agents spend a huge portion of their context window and reasoning steps fight
 
 `agent-sh` is a deterministic command execution wrapper designed for machine consumption:
 
-- **Strict Token Budgets (`--budget-tokens`):** Guarantees no command blows up the agent's context window. Strips ANSI codes and `\r` progress frames in a single zero-regex byte pass, deduplicates repetitive warnings, and preserves full multi-line `error` / `panic` / `FAILED` / `Traceback` blocks.
+- **Estimated token budgets (`--budget-tokens`)** limit the preview size. Strips ANSI codes and `\r` progress frames in a single zero-regex byte pass, deduplicates repetitive warnings, and prioritizes multi-line `error` / `panic` / `FAILED` / `Traceback` blocks.
 - **Parallel & Fail-Fast Batch Execution (`batch`):** Run multiple independent checks (`cargo fmt`, `cargo clippy`, `cargo test`) concurrently in one tool call (`--parallel`) or sequentially (`--fail-fast`).
 - **Structured JSON Envelope (`--json`):** Always emits `run_id`, `exit_code`, `timed_out`, `duration_ms`, `raw_tokens_est`, `emitted_tokens_est`, `truncated`, `log_path`, `top_diagnostics`, and budgeted `output`.
 - **Hard Sub-Second & Second Process-Group Timeouts (`--timeout` / `--timeout-ms`):** Spawns commands in their own Unix process group (`setpgid`) with event-driven child reaping (zero polling delay) and tears down the entire tree (`SIGTERM` -> `SIGKILL`) on timeout (`124`).
 - **On-Demand Log Inspection & Lifecycle (`log`, `list`, `clean`):** Query persisted logs by exact line range (`--lines START:END`), `--grep`, `--head`, or `--tail`.
 
-## v0.2 Speed Optimizations (v0.1 → v0.2)
+## Current behavior
 
-`v0.2` replaces startup `Regex` DFA compilation with a single-pass zero-regex byte state machine for ANSI/`\r` stripping and `memchr` SIMD diagnostic matching, replaces 10 ms polling sleeps with an event-driven waiter channel, and enables full LTO:
+`run` spools output to disk, then streams it into a cleaned log with bounded head, diagnostic and tail samples. The JSON budget includes escaping, echoed arguments and duplicated diagnostics. Arguments and previews may be shortened. `--raw` opts out and can require substantial memory.
 
-| Workload | `v0.1` Latency | `v0.2` Latency | Speedup |
-| --- | --- | --- | --- |
-| Fast command wrapper overhead (`agent-sh run -- true`) | 15.80 ms | **4.14 ms** | **3.81x faster** |
-| Noisy 800-line ANSI + progress bar build distillation | 44.93 ms | **14.31 ms** | **3.14x faster** |
+Allow four bytes per estimated token. Very small limits still return the minimum report needed to recover the log. `emitted_tokens_est` counts diagnostic and output text. Batch budgets apply per run. Allow disk space for temporary streams and the persisted log.
 
-## Benchmarks (Before vs. After)
+**Verification** · 9 tests passed on macOS and Linux. [Regression cases](tests/reliability.rs) · [CI runs](https://github.com/edumntg/agent-sh/actions/workflows/test.yml)
 
-### 1. Real-World Open-Source Benchmark (`BurntSushi/ripgrep` & `cargo test --verbose`)
+## Measuring output
 
-Measured using [`bench/benchmark_real.sh`](./bench/benchmark_real.sh) against [`BurntSushi/ripgrep`](https://github.com/BurntSushi/ripgrep) (commit `496a9db`) and live `cargo test --verbose`:
+The fixture produced 32,364 bytes in Bash and 1,199 bytes in the JSON report with a 300-token estimate. The noisy-build fixture expects exit 1. A shorter preview may omit context, so compare the retained error with the persisted log.
 
-| Command | Before (Raw) | After (`agent-sh --json`) | Savings |
-| --- | --- | --- | --- |
-| `git log -n 20 --stat -p` (ripgrep) | 41 ms, ~28,077 tokens | **56 ms, ~734 tokens** (`--budget-tokens 400`) | **97.4% fewer tokens (38.3x)** |
-| `cargo test --verbose` | 707 ms, ~1,398 tokens | **337 ms, ~341 tokens** (`--budget-tokens 300`) | **75.6% fewer tokens (4.1x)** |
-
-### 2. Synthetic Noisy Build Failure Benchmark
-
-Measured using [`bench/benchmark.sh`](./bench/benchmark.sh) on a realistic 800-line noisy build/test failure with ANSI colors, `\r` progress bars, repeated warnings, and 2 buried errors:
-
-| Mode | Latency | Output Size | Est. Tokens (~4B/tok) | Savings |
-| --- | --- | --- | --- | --- |
-| Before: raw `bash` | 18 ms | 32,363 bytes | ~8,091 tokens | baseline |
-| After: `agent-sh --budget-tokens 300 --json` | **41 ms** | **2,006 bytes** | **~502 tokens** | **93.8% fewer tokens (16.1x)** |
+These are sample output sizes from a macOS release build. The scripts use Python 3 to measure elapsed time and bytes, check exit codes and estimate tokens at four bytes each. Measure full tasks separately to evaluate cost or success rates. [Earlier measurements](https://github.com/edumntg/agent-sh/blob/6ca8ad921850bf720ccb2f90e0135d8003886df7/README.md#benchmarks-before-vs-after)
 
 ## Installation
 
-Requires Rust (`rustc` / `cargo` 1.75+) on Linux/macOS.
+Requires a current stable Rust toolchain on Linux/macOS.
 
 ```bash
 git clone https://github.com/edumntg/agent-sh.git
@@ -77,6 +62,9 @@ agent-sh --version
 ```bash
 # Run a command with a 300-token output budget, stdin, and timeout
 agent-sh run --budget-tokens 300 --timeout 60 --json -- cargo test
+
+# Inspect a failed command. The wrapper returns the child exit code (1).
+agent-sh run --budget-tokens 150 --timeout-ms 500 --json -- sh -c 'echo "error: missing fixture" >&2; exit 1'
 
 # Run multiple checks in parallel in a single structured call
 agent-sh batch --parallel --budget-tokens 400 --json -- "cargo fmt --check" "cargo clippy" "cargo test"
