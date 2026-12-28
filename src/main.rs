@@ -445,6 +445,6 @@ fn collect_logs(log_dir: &PathBuf) -> Vec<LogEntryInfo> {
             ))
         })
         .collect();
-    items.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    items.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
     items.into_iter().map(|(_, info)| info).collect()
 }

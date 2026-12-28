@@ -51,9 +51,7 @@ pub fn clean_output(raw: &str) -> String {
             }
             b'\r' => {
                 // If followed immediately by '\n', it's CRLF -> just skip '\r'
-                if i + 1 < len && bytes[i + 1] == b'\n' {
-                    i += 1;
-                } else if i + 1 == len {
+                if i + 1 == len || bytes[i + 1] == b'\n' {
                     i += 1;
                 } else {
                     // Mid-line carriage return (progress bar overwrite): rewind to current line_start!
@@ -197,7 +195,45 @@ pub struct DistillResult {
     pub emitted_bytes: usize,
 }
 
-pub fn distill_cleaned(cleaned: &str, raw_bytes: usize, budget_tokens: usize, raw_mode: bool) -> DistillResult {
+pub fn distill_cleaned(
+    cleaned: &str,
+    raw_bytes: usize,
+    budget_tokens: usize,
+    raw_mode: bool,
+) -> DistillResult {
+    let mut result = select_lines(cleaned, raw_bytes, budget_tokens, raw_mode);
+    if !raw_mode {
+        let max = budget_tokens.saturating_mul(4);
+        if result.output.is_empty() && !cleaned.trim().is_empty() {
+            result.output = result
+                .top_diagnostics
+                .first()
+                .map(String::as_str)
+                .unwrap_or(cleaned)
+                .to_owned();
+        }
+        let mut remaining = max;
+        for text in std::iter::once(&mut result.output).chain(result.top_diagnostics.iter_mut()) {
+            let mut cut = remaining.min(text.len());
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            result.truncated |= cut < text.len();
+            text.truncate(cut);
+            remaining -= cut;
+        }
+        result.top_diagnostics.retain(|d| !d.is_empty());
+        result.emitted_bytes = max - remaining;
+    }
+    result
+}
+
+fn select_lines(
+    cleaned: &str,
+    raw_bytes: usize,
+    budget_tokens: usize,
+    raw_mode: bool,
+) -> DistillResult {
     if raw_mode {
         let trimmed = cleaned.trim_end().to_string();
         let emitted_bytes = trimmed.len();
@@ -305,7 +341,7 @@ pub fn distill_cleaned(cleaned: &str, raw_bytes: usize, budget_tokens: usize, ra
             for j in start..end {
                 if !included_idx[j] {
                     let cand = &deduped[j];
-                    if diag_used + cand.len() + 1 <= diag_budget {
+                    if diag_used + cand.len() < diag_budget {
                         included_idx[j] = true;
                         diag_lines.push(cand.clone());
                         diag_used += cand.len() + 1;
