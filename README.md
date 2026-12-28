@@ -43,11 +43,28 @@ Measured using [`bench/benchmark.sh`](./bench/benchmark.sh) on a realistic 800-l
 | Before: raw `bash` | 18 ms | 32,363 bytes | ~8,091 tokens | baseline |
 | After: `agent-sh --budget-tokens 300 --json` | **41 ms** | **2,006 bytes** | **~502 tokens** | **93.8% fewer tokens (16.1x)** |
 
+## Installation
+
+Requires Rust (`rustc` / `cargo` 1.75+) on Linux/macOS.
+
+```bash
+git clone https://github.com/edumntg/agent-sh.git
+cd agent-sh
+
+# Option A: install directly into Cargo's bin directory (~/.cargo/bin)
+cargo install --path .
+
+# Option B: build release binary and copy into PATH
+cargo build --release
+install -m 755 target/release/agent-sh ~/.local/bin/agent-sh
+
+# Verify installation
+agent-sh --version
+```
+
 ## Usage
 
 ```bash
-cargo build --release
-
 # Run a command with a 300-token output budget and 60s hard timeout
 agent-sh run --budget-tokens 300 --timeout 60 --json -- cargo test
 
@@ -55,9 +72,59 @@ agent-sh run --budget-tokens 300 --timeout 60 --json -- cargo test
 agent-sh log <run-id> --grep "error\[E" --context 3 --json
 ```
 
-## Testing
+## Testing & Verification
 
 ```bash
+# Run integration tests (ANSI stripping, dedup, token budgeting, process-group timeout kill)
 cargo test
+
+# Quick live smoke test
+agent-sh run --budget-tokens 200 --timeout 10 --json -- ls -la
+
+# Run reproducible benchmarks (synthetic noisy build + real BurntSushi/ripgrep & cargo)
 ./bench/benchmark.sh
+./bench/benchmark_real.sh
+```
+
+## Integrating with AI Agents & Harnesses
+
+### 1. Skills-Compatible Agents (Antigravity, Claude Code, Codex CLI)
+
+Install the compact [`SKILL.md`](./SKILL.md) into your agent's skills directory once `agent-sh` is on `PATH`:
+
+```bash
+# Antigravity
+mkdir -p ~/.gemini/antigravity/skills/agent-sh && cp SKILL.md ~/.gemini/antigravity/skills/agent-sh/
+
+# Claude Code
+mkdir -p ~/.claude/skills/agent-sh && cp SKILL.md ~/.claude/skills/agent-sh/
+
+# Codex CLI
+mkdir -p ~/.codex/skills/agent-sh && cp SKILL.md ~/.codex/skills/agent-sh/
+```
+
+### 2. Instruction-File Harnesses (`AGENTS.md`, `CLAUDE.md`, Cursor, Windsurf, Cline)
+
+Add to your project rules:
+
+```markdown
+- Wrap noisy build/test commands with `agent-sh run --budget-tokens 600 --timeout 60 --json -- <cmd>`.
+- If `truncated: true`, inspect the persisted log on demand via `agent-sh log <run_id> --grep <pattern> --json`.
+```
+
+### 3. Custom Agent Harnesses (Drop-in Shell Tool Replacement)
+
+Replace raw `subprocess.run` / `exec` in your agent's `bash` tool with `agent-sh`:
+
+```python
+import json, subprocess
+
+def run_tool(cmd: list[str], budget_tokens: int = 800, timeout: int = 60) -> dict:
+    res = subprocess.run(
+        ["agent-sh", "run", "--budget-tokens", str(budget_tokens),
+         "--timeout", str(timeout), "--json", "--", *cmd],
+        capture_output=True, text=True,
+    )
+    # Always emits valid JSON even when child exits non-zero or times out (124)
+    return json.loads(res.stdout)
 ```
