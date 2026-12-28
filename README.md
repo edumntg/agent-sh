@@ -18,10 +18,20 @@ AI agents spend a huge portion of their context window and reasoning steps fight
 
 `agent-sh` is a deterministic command execution wrapper designed for machine consumption:
 
-- **Strict Token Budgets (`--budget-tokens`):** Guarantees no command blows up the agent's context window. Strips ANSI codes and `\r` progress frames, deduplicates repetitive warnings, and prioritizes `error` / `panic` / `FAILED` lines.
+- **Strict Token Budgets (`--budget-tokens`):** Guarantees no command blows up the agent's context window. Strips ANSI codes and `\r` progress frames in a single zero-regex byte pass, deduplicates repetitive warnings, and preserves full multi-line `error` / `panic` / `FAILED` / `Traceback` blocks.
+- **Parallel & Fail-Fast Batch Execution (`batch`):** Run multiple independent checks (`cargo fmt`, `cargo clippy`, `cargo test`) concurrently in one tool call (`--parallel`) or sequentially (`--fail-fast`).
 - **Structured JSON Envelope (`--json`):** Always emits `run_id`, `exit_code`, `timed_out`, `duration_ms`, `raw_tokens_est`, `emitted_tokens_est`, `truncated`, `log_path`, `top_diagnostics`, and budgeted `output`.
-- **Hard Process-Group Timeouts (`--timeout`):** Spawns commands in their own Unix process group (`setpgid`) and tears down the entire tree (`SIGTERM` -> `SIGKILL`) on timeout (exit code `124`).
-- **On-Demand Log Inspection (`log`):** Persists the full cleaned log to disk so agents can `grep` or `tail` specific sections only when needed.
+- **Hard Sub-Second & Second Process-Group Timeouts (`--timeout` / `--timeout-ms`):** Spawns commands in their own Unix process group (`setpgid`) with event-driven child reaping (zero polling delay) and tears down the entire tree (`SIGTERM` -> `SIGKILL`) on timeout (`124`).
+- **On-Demand Log Inspection & Lifecycle (`log`, `list`, `clean`):** Query persisted logs by exact line range (`--lines START:END`), `--grep`, `--head`, or `--tail`.
+
+## v0.2 Speed Optimizations (v0.1 → v0.2)
+
+`v0.2` replaces startup `Regex` DFA compilation with a single-pass zero-regex byte state machine for ANSI/`\r` stripping and `memchr` SIMD diagnostic matching, replaces 10 ms polling sleeps with an event-driven waiter channel, and enables full LTO:
+
+| Workload | `v0.1` Latency | `v0.2` Latency | Speedup |
+| --- | --- | --- | --- |
+| Fast command wrapper overhead (`agent-sh run -- true`) | 15.80 ms | **4.14 ms** | **3.81x faster** |
+| Noisy 800-line ANSI + progress bar build distillation | 44.93 ms | **14.31 ms** | **3.14x faster** |
 
 ## Benchmarks (Before vs. After)
 
@@ -65,11 +75,19 @@ agent-sh --version
 ## Usage
 
 ```bash
-# Run a command with a 300-token output budget and 60s hard timeout
+# Run a command with a 300-token output budget, stdin, and timeout
 agent-sh run --budget-tokens 300 --timeout 60 --json -- cargo test
 
-# Query the full persisted log if truncated
+# Run multiple checks in parallel in a single structured call
+agent-sh batch --parallel --budget-tokens 400 --json -- "cargo fmt --check" "cargo clippy" "cargo test"
+
+# Query the full persisted log by regex, line range, or tail
 agent-sh log <run-id> --grep "error\[E" --context 3 --json
+agent-sh log <run-id> --lines 10:50 --json
+
+# List or prune persisted logs
+agent-sh list --limit 10 --json
+agent-sh clean --keep 10 --json
 ```
 
 ## Testing & Verification

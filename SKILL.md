@@ -1,35 +1,36 @@
 ---
 name: agent-sh
-description: Structured, token-budgeted command runner with hard process-group timeouts, ANSI/progress stripping, diagnostic extraction, and persisted logs. Use instead of raw unbounded shell execution.
+description: Structured, token-budgeted command and parallel batch runner with hard process-group timeouts, ANSI/progress stripping, diagnostic extraction, and persisted logs.
 ---
 
 # agent-sh
 
-Run build, test, and ops commands with guaranteed token budgets and structured JSON output.
+Run single or batch commands with strict token budgets, clean timeouts, and structured JSON output.
 
 ## Commands
 
-1. **Run a command with token budget & timeout**:
+1. **Run a single command**:
    ```bash
-   agent-sh run --budget-tokens 800 --timeout 60 --json -- cargo test
+   agent-sh run --budget-tokens 800 --timeout 60 [--cwd <dir>] [--env K=V] [--stdin <str>] --json -- cargo test
    ```
-   Flags:
-   - `--budget-tokens <N>` (default `1000`): hard cap on emitted output tokens (~4 bytes/token).
-   - `--timeout <secs>` (default `60`): kills entire process group (`SIGTERM` -> `SIGKILL`) on expiry.
-   - `--cwd <dir>`: working directory.
-   - `--env KEY=VAL`: repeatable environment variable injection.
-   - `--log-dir <dir>`: where full logs are persisted (default `/tmp/agent-sh-runs`).
-
-   JSON fields returned:
-   `run_id`, `exit_code`, `timed_out`, `duration_ms`, `raw_tokens_est`, `emitted_tokens_est`, `truncated`, `log_path`, `top_diagnostics`, `output`.
-
-2. **Inspect persisted full log on demand** (only when `truncated: true` and you need more context):
+   Flags: `--timeout-ms <ms>` for sub-second timeouts, `--stdin-file <path>`, `--raw` to disable truncation.
+2. **Run multiple commands concurrently or fail-fast**:
    ```bash
-   agent-sh log <run-id> --grep "panicked at" --context 3 --budget-tokens 600 --json
-   agent-sh log <run-id> --tail 50 --json
+   agent-sh batch --parallel --budget-tokens 400 --json -- "cargo fmt --check" "cargo clippy" "cargo test"
+   agent-sh batch --fail-fast --json -- "npm run typecheck" "npm test"
+   ```
+3. **Inspect persisted full log on demand** (when `truncated: true`):
+   ```bash
+   agent-sh log <run-id> --grep "error\[E" --context 3 --json
+   agent-sh log <run-id> --lines 50:100 --json
+   agent-sh log <run-id> --tail 40 --json
+   ```
+4. **List or prune persisted logs**:
+   ```bash
+   agent-sh list --limit 10 --json
+   agent-sh clean --keep 10 --json
    ```
 
 ## Exit Codes
 
-- Propagates the child command's exit code (`0` on success, non-zero on failure, `124` on timeout).
-- Always emits valid JSON to stdout when `--json` is passed, even on failure or timeout.
+- Propagates child exit code (`0` success, non-zero failure, `124` timeout). Always emits valid JSON with `--json`.

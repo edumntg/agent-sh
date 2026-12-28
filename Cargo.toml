@@ -1,6 +1,6 @@
 [package]
 name = "agent-sh"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Structured, token-budgeted shell and task runner built for AI agents"
 
@@ -8,6 +8,7 @@ description = "Structured, token-budgeted shell and task runner built for AI age
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 libc = "0.2"
+memchr = "2.7"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -16,3 +17,10 @@ serde_json = "1.0"
 assert_cmd = "2.0"
 predicates = "3.1"
 tempfile = "3.14"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
